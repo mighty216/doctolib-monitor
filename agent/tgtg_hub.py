@@ -8,6 +8,7 @@ import collections
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -42,7 +43,27 @@ MIN_INTERVAL = 15
 STATE_EVERY = 20  # s
 
 
-BACKOFF = (5, 5, 30, 60, 120, 300, 600)  # secondes d'attente après le 1er, 2e, 3e… échec 403 d'affilée
+BACKOFF = (5, 5, 30, 30, 60, 60, 120)  # secondes d'attente après le 1er, 2e, 3e… échec 403 d'affilée SUR LE PROXY EN COURS
+DEAD_PROXY_SECONDS = 1800  # un proxy injoignable (sortie Webshare HS) est évité pendant 30 min lors des rotations
+FLAGGED_PROXY_SECONDS = 900  # un proxy bloqué par DataDome (3 × 403 d'affilée) est évité pendant 15 min
+
+# ATTENTION (17/11) : ce fichier est aussi distribué par GitHub via /maj (agent/tgtg_hub.py). Toute réparation locale
+# DOIT être reportée dans le dépôt, sinon la prochaine mise à jour l'efface (c'est arrivé le 15/11, voir TGTG_LESSONS.md).
+# La commande /maj de ce bot refuse d'installer un tgtg_hub.py qui ne contient plus ce marqueur.
+RESILIENCE_MARKER = "def is_proxy_down("
+
+
+def is_proxy_down(e):
+    """Vrai si l'erreur vient du proxy lui-même (sortie Webshare HS : 502 Bad Gateway, connexion fermée, délai
+    dépassé…) et pas de TGTG. Rien à attendre de ce proxy : il faut en changer tout de suite."""
+    try:
+        import requests
+        if isinstance(e, (requests.exceptions.ProxyError, requests.exceptions.ConnectTimeout)):
+            return True
+    except ImportError:
+        pass
+    s = str(e)
+    return any(k in s for k in ("ProxyError", "Unable to connect to proxy", "Tunnel connection failed"))
 
 
 def token_valid_for(access_token, minutes=30):
@@ -81,6 +102,9 @@ class Bot:
         self.last_scan = 0.0
         self.last_ok = time.time()
         self.fail_count = 0
+        self.proxy_fails = 0       # échecs d'affilée sur le proxy EN COURS (remis à 0 à chaque rotation / succès)
+        self.rotations_since_ok = 0
+        self.dead_until = {}       # n° de proxy -> instant jusqu'auquel on l'évite (proxy injoignable ou bloqué)
         self.down_alerted = False
         self.proxy_index = 1  # toujours via les proxys Webshare tournants (comme l'ancien script), jamais l'IP du serveur
         self.cookies = {}        # n° de proxy -> cookie DataDome qui a FONCTIONNÉ avec ce proxy (il est lié à son IP)
@@ -89,6 +113,7 @@ class Bot:
         self.orders = []
         self.force_refresh = False
         self.last_refresh_try = 0.0
+        self.captcha_streak = 0  # 403 DataDome d'affilée (scans + réservations, tous proxys) ; remis à 0 au 1er scan OK
         self.ok_count, self.last_beat = 0, time.time()  # bilan périodique des scans réussis dans le journal
         self.stop = False
         self.scan_lock = threading.Lock()  # « Scanner maintenant » et la boucle de scan ne doivent jamais appeler TGTG en même temps
@@ -221,35 +246,47 @@ class Bot:
             c.cookie = f"datadome={fresh[-1]}"
 
     def refresh_if_due(self):
-        """Renouvellement du jeton (toutes les 4 h) : l'appel le plus surveillé par DataDome. Il passe en direct depuis le
-        serveur ; on remet ensuite proxy ET cookie d'avant (le cookie reçu en direct est lié à l'IP du serveur)."""
+        """Renouvellement du jeton d'accès. TGTG LIE le jeton d'accès à l'IP qui l'a obtenu (401 « Invalid token for
+        clientIp=… » sinon) : il doit donc passer par la MÊME sortie que les scans (proxy en cours), jamais en direct."""
         c = self.client
         if not hasattr(c, "_refresh_token"):
             return
-        # Échéance réelle du jeton (JWT, 48 h chez TGTG) au lieu des 4 h supposées par la lib ; renouvellement si < 6 h
-        # restantes ou après un 401. Jamais plus d'une tentative toutes les 10 min (pas de martèlement si ça échoue).
+        # Échéance réelle du jeton (JWT, 48 h chez TGTG) ; renouvellement si < 6 h restantes, après un 401 ou un
+        # changement de proxy. Au plus une tentative / 10 min en routine, / 60 s si forcé (pas de martèlement).
         if not self.force_refresh and token_valid_for(c.access_token, 360):
             return
-        if time.time() - self.last_refresh_try < 600:
+        if time.time() - self.last_refresh_try < (60 if self.force_refresh else 600):
             return
         self.last_refresh_try, self.force_refresh = time.time(), False
-        keep_px, keep_ck = c.proxies, c.cookie
         try:
-            c.proxies, c.last_time_token_refreshed = None, None
+            c.last_time_token_refreshed = None
             c._refresh_token()
         except Exception:
-            c.proxies, c.cookie, c.last_time_token_refreshed = keep_px, keep_ck, None
-            c._refresh_token()  # dernier recours : via le proxy
-        finally:
-            c.proxies, c.cookie = keep_px, keep_ck
-        self.log("Jeton TGTG renouvelé")
+            self.fresh_cookie()  # cookie DataDome neuf pour cette IP, puis un seul nouvel essai
+            c.last_time_token_refreshed = None
+            c._refresh_token()
+        # la lib met tout le Set-Cookie dans c.cookie : on ne garde que le cookie DataDome (lié à cette même IP)
+        m = re.search(r"datadome=[^;]+", str(c.cookie or ""))
+        if m:
+            c.cookie = m.group(0)
+        self.log(f"Jeton TGTG renouvelé (proxy {self.proxy_index})")
         self.save_tokens()  # tout de suite : sinon, si le scan qui suit échoue, les nouveaux jetons sont perdus au redémarrage
 
     def rotate_proxy(self):
         p = self.cfg.get("tgtg", {}).get("proxy")
         if not p:
             return
-        self.proxy_index = (self.proxy_index % int(p.get("count", 1))) + 1
+        count = int(p.get("count", 1))
+        nxt = self.proxy_index
+        for _ in range(count):  # proxy suivant, en sautant ceux constatés injoignables ou bloqués récemment
+            nxt = (nxt % count) + 1
+            if self.dead_until.get(nxt, 0) <= time.time():
+                break
+        else:
+            nxt = (self.proxy_index % count) + 1  # tous marqués : on retente quand même dans l'ordre
+        self.proxy_index = nxt
+        self.proxy_fails = 0
+        self.rotations_since_ok += 1
         try:
             self.client.proxies = self.proxies()
             self.client.session.cookies.clear()  # nouvelle IP : cookie connu pour ce proxy, sinon l'original (1 essai), sinon neuf
@@ -263,6 +300,8 @@ class Bot:
                 self.fresh_cookie()
         except Exception:
             pass
+        self.force_refresh = True  # nouvelle IP : le jeton d'accès (lié à l'ancienne IP) y serait refusé
+        self.last_refresh_try = 0.0
         self.log(f"Rotation du proxy -> {p['user_base']}{self.proxy_index}", "warn")
 
     # ------------------------------------------------------------------ extraction d'un favori
@@ -307,6 +346,9 @@ class Bot:
             self.hub.message("✅ TGTG : les scans fonctionnent de nouveau.")
             self.log("Scans de nouveau OK", "ok")
         self.fail_count, self.down_alerted = 0, False
+        self.proxy_fails, self.rotations_since_ok = 0, 0
+        self.captcha_streak = 0
+        self.dead_until.pop(self.proxy_index, None)
         self.ok_count += 1
         if time.time() - self.last_beat >= 300:
             self.log(f"{self.ok_count} scan(s) OK en {int(time.time() - self.last_beat) // 60} min (proxy {self.proxy_index})")
@@ -336,15 +378,27 @@ class Bot:
         self.hub.message(text, html=True, markup={"inline_keyboard": [row]})
         self.hub.flush(self.state())  # une alerte ne doit pas attendre le prochain envoi périodique
 
+    def note_captcha(self):
+        # 03/12 : captcha sur order/v8/create puis sur les scans. Tous les 4 captchas d'affilée, jeton renouvelé au prochain scan.
+        self.captcha_streak += 1
+        if self.captcha_streak % 4 == 0:
+            self.force_refresh = True
+            self.log(f"{self.captcha_streak} captchas d'affilée : renouvellement du jeton au prochain scan", "warn")
+
     def reserve(self, item_id, qty, auto=False):
         try:
             order = self.client.create_order(item_id, qty)
             oid = order.get("id", "?")
             self.log(f"Réservation {'auto ' if auto else ''}OK : {oid}", "ok")
             return (f"✅ <b>{'Réservé automatiquement' if auto else 'Réservé'} !</b> ({qty} panier(s))\nCommande : <code>{esc(oid)}</code>\n"
-                    f"⚠️ Paye dans l'app TGTG dans les minutes qui viennent.\nPour annuler : /annuler {esc(oid)}")
+                    f"⚠️ Paye dans l'app TGTG dans les minutes qui viennent.\nPour annuler (appuie pour copier) :\n<code>/annuler {esc(oid)}</code>")
         except Exception as e:
             self.log(f"Réservation impossible : {e}", "bad")
+            if "403" in str(e)[:6] and "captcha-delivery" in str(e):
+                self.note_captcha()
+                link = f"https://share.toogoodtogo.com/item/{item_id}"
+                return (f"⚠️ <b>Réservation bloquée par un captcha TGTG.</b>\n"
+                        f"👉 <a href=\"{esc(link)}\">Réserve-le vite dans l'appli</a>")
             return f"❌ Réservation impossible : {esc(e)}"
 
     def scan_loop(self):
@@ -359,20 +413,44 @@ class Bot:
                 self.save_tokens()
             except Exception as e:
                 self.fail_count += 1
-                self.log(f"Scan en erreur ({self.fail_count}) : {str(e)[:150]}", "warn")
+                self.proxy_fails += 1
+                self.log(f"Scan en erreur ({self.fail_count}, proxy {self.proxy_index}) : {str(e)[:150]}", "warn")
                 blocked = "403" in str(e)
-                if "401" in str(e)[:6]:
+                proxy_down = is_proxy_down(e)
+                wait = 15
+                if proxy_down:
+                    # sortie Webshare HS (502, connexion refusée…) : TGTG n'est même pas atteint, attendre ne sert à
+                    # rien (15/11 : 3 min perdues sur le proxy 5 mort). 2e échec d'affilée -> proxy suivant, évité 30 min.
+                    wait = 5
+                    if self.proxy_fails >= 2:
+                        self.dead_until[self.proxy_index] = time.time() + DEAD_PROXY_SECONDS
+                        self.log(f"Proxy {self.proxy_index} injoignable, évité pendant {DEAD_PROXY_SECONDS // 60} min", "warn")
+                        self.rotate_proxy()
+                elif "401" in str(e)[:6]:
                     # jeton refusé : un changement de proxy n'y peut rien, on force un renouvellement au prochain scan
                     self.force_refresh = True
-                elif self.fail_count >= 10 and self.fail_count % 5 == 0:  # on reste sur le proxy + cookie qui marchent ; changement seulement après un long échec
+                elif blocked:
+                    self.note_captcha()
+                    # 403 DataDome (captcha) : cette IP est grillée pour un moment (11/11, 15/11, 17/11). Attente selon les
+                    # échecs SUR CE PROXY (pas le total : sinon un proxy neuf hérite d'une longue attente), et proxy
+                    # suivant au 3e 403 d'affilée (cookie neuf + jeton renouvelé via la nouvelle IP).
+                    wait = BACKOFF[min(self.proxy_fails - 1, len(BACKOFF) - 1)]
+                    if self.proxy_fails >= 3:
+                        self.dead_until[self.proxy_index] = time.time() + FLAGGED_PROXY_SECONDS
+                        self.log(f"Proxy {self.proxy_index} bloqué par DataDome, évité pendant {FLAGGED_PROXY_SECONDS // 60} min", "warn")
+                        self.rotate_proxy()
+                        wait = 5
+                elif self.proxy_fails >= 5:  # autre erreur persistante sur cette sortie : on en change
                     self.rotate_proxy()
+                cnt = int((self.cfg.get("tgtg", {}).get("proxy") or {}).get("count", 1) or 1)
+                if self.rotations_since_ok >= cnt:
+                    # tous les proxys essayés sans succès : blocage général, on ralentit (ne pas entretenir le blocage)
+                    wait = max(wait, 120)
                 if time.time() - self.last_ok > 600 and not self.down_alerted:
                     self.down_alerted = True
                     self.hub.message(f"🔴 TGTG : plus aucun scan réussi depuis 10 min ({str(e)[:100]}). Jeton mort, proxy HS ou blocage ?")
                     self.log("Plus de scan réussi depuis 10 min", "bad")
-                # blocage DataDome : on ralentit de plus en plus (le blocage dépend du rythme des requêtes et est
-                # temporaire ; marteler toutes les 4 s sur tous les proxys l'entretient)
-                time.sleep(BACKOFF[min(self.fail_count - 1, len(BACKOFF) - 1)] if blocked else 15)
+                time.sleep(wait)
                 continue
             time.sleep(self.settings["interval"])
 
@@ -404,7 +482,7 @@ class Bot:
         lines = ["📦 <b>Commandes actives</b>\n"]
         for o in orders:
             name = (o.get("item", {}) or {}).get("name") or o.get("item_name") or "?"
-            lines.append(f"• <b>{esc(name)}</b> — {esc(o.get('state', '?'))}\n  <code>{esc(o.get('id', '?'))}</code>")
+            lines.append(f"• <b>{esc(name)}</b> — {esc(o.get('state', '?'))}\n  <code>/annuler {esc(o.get('id', '?'))}</code>")
         return "\n".join(lines)
 
     def refresh_orders_quietly(self):
@@ -462,8 +540,17 @@ class Bot:
             return True, f"⏰ Plage de scan : {a}h → {b}h.", False
         if cmd in ("maj", "update", "upgrade"):
             import updater
+
+            def guarded_fetch(url, timeout=30):
+                # garde-fou : le 15/11, /maj a remplacé ce fichier par une version GitHub sans les correctifs proxy /
+                # DataDome -> scans bloqués le 17/11. update_files n'écrit rien si fetch lève une exception.
+                data = updater._get(url, timeout)
+                if url.endswith("/agent/tgtg_hub.py") and RESILIENCE_MARKER.encode() not in data:
+                    raise RuntimeError("la version GitHub de tgtg_hub.py a perdu les correctifs proxy/DataDome "
+                                       "(voir TGTG_LESSONS.md) : reporte-les dans le dépôt avant de mettre à jour")
+                return data
             try:
-                changed, sha = updater.update_files()
+                changed, sha = updater.update_files(fetch=guarded_fetch)
             except Exception as e:
                 return False, f"❌ Mise à jour impossible : {str(e)[:200]} (rien n'a été modifié)", False
             if not changed:
@@ -563,6 +650,16 @@ class Bot:
                           f"Dernier scan : {last}\nPlage : {s['hour_start']}h → {s['hour_end']}h "
                           f"({'actif' if self.in_hours() else 'hors plage'})\nIntervalle : {s['interval']} s\n"
                           f"Auto-réservation : {'✅' if s['auto_reserve'] else '⛔'} (x{s['auto_quantity']})"), False
+        if cmd == "fix":
+            # réparation par Claude dans une unité systemd à part : elle survit au redémarrage de ce bot
+            with open(os.path.join(HERE, ".tgtg_fix_request"), "w") as f:
+                f.write(" ".join(w))
+            r = subprocess.run(["sudo", "-n", "systemctl", "start", "--no-block", "hub-tgtg-watchdog.service"],
+                               capture_output=True, text=True, timeout=20)
+            if r.returncode != 0:
+                return False, f"Impossible de lancer la réparation : {(r.stderr or r.stdout)[:200]}", False
+            self.log("Réparation Claude demandée (/fix)", "warn")
+            return True, "🔧 Réparation lancée : Claude analyse les logs et corrige. Résultat ici dans quelques minutes.", False
         if cmd == "reboot":
             self.reboot = True
             return True, "🔄 Redémarrage du bot TGTG…", False
@@ -626,6 +723,7 @@ class Bot:
                 {"id": "reserver", "label": "Réserver", "args": [{"name": "item", "label": "Id du panier"}, {"name": "qty", "label": "Quantité (1-3)"}]},
                 {"id": "annuler", "label": "Annuler une commande", "args": [{"name": "order", "label": "Numéro de commande"}]},
                 {"id": "maj", "label": "⬆️ Mettre à jour les bots", "confirm": "Télécharger la dernière version et redémarrer tous les bots ?"},
+                {"id": "fix", "label": "🔧 Réparer (Claude)", "confirm": "Lancer une réparation automatique par Claude ?"},
                 {"id": "reboot", "label": "🔄 Redémarrer le bot", "danger": True, "confirm": "Redémarrer le bot TGTG ?"},
             ],
             "settings": [
@@ -637,7 +735,8 @@ class Bot:
                 {"key": "auto_quantity", "label": "Paniers réservés automatiquement", "type": "select", "options": ["1", "2", "3"], "value": str(s["auto_quantity"])},
             ],
             "log": list(self.logbuf)[-40:],
-            "telegram": [{"cmd": "maj", "text": "mettre à jour tous les bots"}, {"cmd": "jours", "text": "jours de scan (ex : /jours lun-ven)"}],
+            "telegram": [{"cmd": "maj", "text": "mettre à jour tous les bots"}, {"cmd": "jours", "text": "jours de scan (ex : /jours lun-ven)"},
+                         {"cmd": "fix", "text": "réparer TGTG avec Claude (option : décris le problème)"}],
         }
 
     # ------------------------------------------------------------------ boucle principale
